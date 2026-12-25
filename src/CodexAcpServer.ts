@@ -543,6 +543,23 @@ interface PendingTurnStart {
     resolve: (turnId: string | null) => void;
 }
 
+/** A steered message that a prompt takes as its next turn while it waits for its subagents. */
+interface SteeredTurn {
+    request: acp.PromptRequest;
+    clientUserMessageId: string;
+    /** Tells the steering request whether the turn started. Only the first call counts. */
+    started: (wasStarted: boolean) => void;
+}
+
+/**
+ * Whether the prompt's response waits for subagents. `_meta.codex.waitForSubagents: false` asks for the response at
+ * the end of the turn, such as for a client's own note to the agent. The subagents go on running.
+ */
+function promptWaitsForSubagents(meta: acp.PromptRequest["_meta"]): boolean {
+    const codex = meta?.["codex"];
+    return !(isRecord(codex) && codex["waitForSubagents"] === false);
+}
+
 interface ActivePrompt {
     inputKind: PromptKind;
     completion: Promise<void>;
@@ -554,6 +571,8 @@ interface ActivePrompt {
     /** Set by plain `session/cancel` so the plan-review branch can detect cancellation without `signal` being aborted. */
     cancelRequested: boolean;
     currentTurn: TurnInterruptParams | null;
+    /** Set while the prompt waits for the subagents of its completed turn. */
+    joinSubagentWait: ((turn: SteeredTurn) => void) | null;
     requestCancel: () => void;
     requestClose: () => void;
     complete: () => void;
@@ -2852,7 +2871,8 @@ export class CodexAcpServer {
             }
             closeGeneration = this.bumpSessionGeneration(params.sessionId);
             if (sessionState) {
-                if (sessionState.subagents instanceof StandardSubagentEventRouter) await sessionState.subagents.finishOutstanding("disconnected");
+                await sessionState.subagents.finishOutstanding(
+                    sessionState.subagents instanceof StandardSubagentEventRouter ? "disconnected" : "cancelled");
                 await sessionState.asyncTasks.finishAll("stopped");
             }
             await this.reportCodexTurnState(params.sessionId, {state: "idle", stopReason: "cancelled"});
@@ -3242,7 +3262,8 @@ export class CodexAcpServer {
             // `turn/completed` ever arrives for it.
             const previousClient = this.codexAcpClient;
             for (const session of this.sessions.values()) {
-                if (session.subagents instanceof StandardSubagentEventRouter) await session.subagents.finishOutstanding("disconnected");
+                await session.subagents.finishOutstanding(
+                    session.subagents instanceof StandardSubagentEventRouter ? "disconnected" : "failed");
             }
             apply(replacement);
             if (this.initializeRequest === null) {
@@ -3464,6 +3485,10 @@ export class CodexAcpServer {
                         session.subagentTransition = session.subagents.finishOutstanding("disconnected")
                             .catch(error => logger.error("Failed to report child observability loss", error));
                         session.subagents = this.createSubagentRouter(session.sessionId);
+                    } else if (!this.activePrompts.has(session.sessionId)) {
+                        // A waiting prompt reports its own subagents. These outlived theirs.
+                        session.subagentTransition = session.subagents.finishOutstanding("failed")
+                            .catch(error => logger.error("Failed to report subagent loss", error));
                     }
                     session.asyncTasks.finishAll("failed").catch(error => {
                         logger.error("Failed to finish background terminal tasks after the Codex process exited", error);
@@ -4137,6 +4162,12 @@ export class CodexAcpServer {
         const mustWait = activePrompt !== undefined && (activePrompt.cancelRequested
             || activePrompt.inputKind.kind === "codexTurnCommand"
                 && (activePrompt.inputKind.name === "compact" || activePrompt.inputKind.name === "review"));
+        // The turn of a waiting prompt has ended, so there is none to inject into.
+        if (params._meta?.steering?.joinSubagentWait === true
+            && await this.joinSubagentWait(params, clientUserMessageId)) {
+            logger.log("Steering session joined the subagent wait", {sessionId: params.sessionId});
+            return {outcome: "injected"};
+        }
         const turnId = mustWait ? null : await this.getSteerableTurnId(sessionState);
         if (insertion?.signal.aborted) throw RequestError.requestCancelled();
         if (turnId) {
@@ -4148,6 +4179,48 @@ export class CodexAcpServer {
         }
         return params._meta?.steering?.idleBehavior === "promptRequired"
             ? {outcome: "promptRequired", reason: "noRunningTurn"} : null;
+    }
+
+    /**
+     * Hands a steering prompt to the prompt that waits for its subagents. Slash commands need their own prompt.
+     *
+     * @returns true when a turn of that prompt started with the message.
+     */
+    private async joinSubagentWait(params: SessionSteerRequest, clientUserMessageId: string): Promise<boolean> {
+        const activePrompt = this.activePrompts.get(params.sessionId);
+        const join = activePrompt?.cancelRequested ? null : activePrompt?.joinSubagentWait;
+        if (!join || this.availableCommands.classifyPrompt(params.prompt).kind !== "prompt") return false;
+        const [started, resolveStarted] = createDeferred<boolean>();
+        join({request: {sessionId: params.sessionId, prompt: params.prompt}, clientUserMessageId, started: resolveStarted});
+        return await started;
+    }
+
+    /**
+     * Waits for the subagents of a completed turn. A message that joins the wait ends it early.
+     *
+     * @returns the message to run as the next turn, or null once the wait is over.
+     */
+    private async waitForSubagentsOrMessage(
+        activePrompt: ActivePrompt,
+        sessionState: SessionState,
+        eventHandler: CodexEventHandler,
+        signal: AbortSignal,
+    ): Promise<SteeredTurn | null> {
+        const joined = new AbortController();
+        let steered: SteeredTurn | null = null;
+        if (sessionState.subagents.hasOutstanding()) {
+            activePrompt.joinSubagentWait = turn => {
+                activePrompt.joinSubagentWait = null;
+                steered = turn;
+                joined.abort();
+            };
+        }
+        try {
+            await eventHandler.waitForNativeSubagents(AbortSignal.any([signal, joined.signal]));
+        } finally {
+            activePrompt.joinSubagentWait = null;
+        }
+        return steered;
     }
 
     /**
@@ -4364,8 +4437,11 @@ export class CodexAcpServer {
         return {
             sessionId: sessionId,
             prompt: prompt as acp.ContentBlock[],
-            ...(idleBehavior === "promptRequired" ? {
-                _meta: {steering: {idleBehavior}},
+            ...(idleBehavior === "promptRequired" || steering?.["joinSubagentWait"] === true ? {
+                _meta: {steering: {
+                    ...(idleBehavior === "promptRequired" ? {idleBehavior} : {}),
+                    ...(steering?.["joinSubagentWait"] === true ? {joinSubagentWait: true as const} : {}),
+                }},
             } : {}),
         };
     }
@@ -5481,6 +5557,7 @@ export class CodexAcpServer {
             interactionSignal: interactionAbortController.signal,
             cancelRequested: false,
             currentTurn: null,
+            joinSubagentWait: null,
             requestCancel: () => {
                 interactionAbortController.abort();
                 abortController.abort();
@@ -6042,6 +6119,7 @@ export class CodexAcpServer {
         let agentFileChangeReportTurnId: string | null = null;
         let agentFileChangeReportUnavailableReason: AgentFileChangeReportUnavailableReason = "providerError";
         let promptWasCancelled = false;
+        const waitsForSubagents = promptWaitsForSubagents(params._meta);
         let recoverableSessionFailure = sessionState.sessionFailure;
         // v1 does not report the client's own prompt, so its cursor lies after the entity before it. That
         // entity is taken now, before any output of this prompt.
@@ -6372,13 +6450,77 @@ export class CodexAcpServer {
                 return cancelledPromptResponse();
             }
 
-            const finishModelTurn = async (turn: Turn) => {
+            /** Starts a further turn of this prompt, after its first one completed. Null when the prompt is cancelled. */
+            const runTurnWithinPrompt = async (request: acp.PromptRequest, clientUserMessageId: string, onStarted?: () => void) => {
+                activePrompt.currentTurn = null;
+                sessionState.currentTurnId = null;
+                sessionState.interruptTurnId = null;
+                const turnPromise = this.runOnAppServer(promptGeneration, promptClient,
+                    () => promptClient.sendPrompt(
+                        request,
+                        agentMode,
+                        modelId,
+                        serviceTier,
+                        disableSummary,
+                        sessionState,
+                        (turnId) => {
+                            const turn = {threadId: params.sessionId, turnId};
+                            activePrompt.currentTurn = turn;
+                            sessionState.hasTurn = true;
+                            if (this.promptShouldStop(params.sessionId, activePrompt)) {
+                                void this.interruptLateStartedTurn(sessionState, turn);
+                                return;
+                            }
+                            sessionState.currentTurnId = turnId;
+                            // Keep the gap before the turn start session-scoped. Once the new turn has
+                            // an identity, snapshot any unchanged session failure as its recovery baseline.
+                            recoverableSessionFailure = sessionState.sessionFailure;
+                            promptNotificationsActive = true;
+                            onStarted?.();
+                        },
+                        () => this.promptShouldStop(params.sessionId, activePrompt),
+                        clientUserMessageId,
+                        activePrompt.interactionSignal,
+                    ),
+                );
+                void turnPromise.catch((err) => {
+                    if (this.activePrompts.get(params.sessionId) !== activePrompt) {
+                        logger.error(`Further turn of cancelled prompt ${params.sessionId} failed after prompt returned`, err);
+                    }
+                });
+                return await Promise.race([
+                    turnPromise,
+                    activePrompt.closeSignal,
+                    this.cancelBeforeTurnStarted(activePrompt),
+                ]);
+            };
+
+            const finishModelTurn = async (turn: Turn): Promise<acp.PromptResponse | null> => {
                 await promptClient.waitForSessionNotifications(params.sessionId);
-                if (turn.status === "completed") {
-                    await promptEventHandler.waitForNativeSubagents(subagentWaitSignal);
-                    if (activePrompt.interactionSignal.aborted) return cancelledPromptResponse();
-                    this.throwIfSubagentWaitLost(appServerLost.signal, sessionState, promptGeneration);
-                    await promptClient.waitForSessionNotifications(params.sessionId);
+                if (!waitsForSubagents) {
+                    // Subagents outlive this prompt, whatever the outcome of its turn.
+                    await promptEventHandler.finishOutstandingCompactions(
+                        turn.status === "interrupted" ? "cancelled" : "failed", params.sessionId);
+                } else if (turn.status === "completed") {
+                    const steered = await this.waitForSubagentsOrMessage(activePrompt, sessionState, promptEventHandler, subagentWaitSignal);
+                    try {
+                        if (activePrompt.interactionSignal.aborted) return cancelledPromptResponse();
+                        this.throwIfSubagentWaitLost(appServerLost.signal, sessionState, promptGeneration);
+                        await promptClient.waitForSessionNotifications(params.sessionId);
+                        if (steered !== null) {
+                            await promptEventHandler.flushPendingErrors();
+                            const next = await runTurnWithinPrompt(steered.request, steered.clientUserMessageId, () => {
+                                steered.started(true);
+                                void this.publishTitleForUserMessage(sessionState, steered.request.prompt)
+                                    .catch(error => logger.error("Failed to publish session title", error));
+                            });
+                            if (next === null) return cancelledPromptResponse();
+                            turnCompleted = next;
+                            return await finishModelTurn(next.turn);
+                        }
+                    } finally {
+                        steered?.started(false);
+                    }
                 } else {
                     await promptEventHandler.finishOutstandingNativeSubagents(turn.status === "interrupted" ? "cancelled" : "failed");
                 }
@@ -6418,47 +6560,10 @@ export class CodexAcpServer {
                         sessionId: params.sessionId,
                         prompt: [{type: "text", text: "Implement the approved plan."}],
                     };
-                    activePrompt.currentTurn = null;
-                    sessionState.currentTurnId = null;
-                    sessionState.interruptTurnId = null;
-                    const implementationClientUserMessageId = `${PLAN_IMPLEMENTATION_MESSAGE_ID_PREFIX}${randomUUID()}`;
-                    const implementationPromise = this.runOnAppServer(promptGeneration, promptClient,
-                        () => promptClient.sendPrompt(
-                            implementationRequest,
-                            agentMode,
-                            modelId,
-                            serviceTier,
-                            disableSummary,
-                            sessionState,
-                            (turnId) => {
-                                const turn = {threadId: params.sessionId, turnId};
-                                activePrompt.currentTurn = turn;
-                                sessionState.hasTurn = true;
-                                if (this.promptShouldStop(params.sessionId, activePrompt)) {
-                                    void this.interruptLateStartedTurn(sessionState, turn);
-                                    return;
-                                }
-                                sessionState.currentTurnId = turnId;
-                                // Keep the approval-to-turn-start gap session-scoped. Once the new turn has
-                                // an identity, snapshot any unchanged session failure as its recovery baseline.
-                                recoverableSessionFailure = sessionState.sessionFailure;
-                                promptNotificationsActive = true;
-                            },
-                            () => this.promptShouldStop(params.sessionId, activePrompt),
-                            implementationClientUserMessageId,
-                            activePrompt.interactionSignal,
-                        ),
+                    turnCompleted = await runTurnWithinPrompt(
+                        implementationRequest,
+                        `${PLAN_IMPLEMENTATION_MESSAGE_ID_PREFIX}${randomUUID()}`,
                     );
-                    void implementationPromise.catch((err) => {
-                        if (this.activePrompts.get(params.sessionId) !== activePrompt) {
-                            logger.error(`Implementation turn for cancelled prompt ${params.sessionId} failed after prompt returned`, err);
-                        }
-                    });
-                    turnCompleted = await Promise.race([
-                        implementationPromise,
-                        activePrompt.closeSignal,
-                        this.cancelBeforeTurnStarted(activePrompt),
-                    ]);
 
                     if (turnCompleted === null) {
                         return cancelledPromptResponse();
@@ -6541,11 +6646,11 @@ export class CodexAcpServer {
             promptNotificationsActive = false;
             try {
                 await promptClient.waitForSessionNotifications(params.sessionId);
-                await eventHandler?.finishOutstandingNativeSubagents(
-                    promptWasCancelled || activePrompt.signal.aborted || this.sessionIsClosing(params.sessionId)
-                        ? "cancelled"
-                        : "failed",
-                );
+                if (promptWasCancelled || activePrompt.signal.aborted || this.sessionIsClosing(params.sessionId)) {
+                    await eventHandler?.finishOutstandingNativeSubagents("cancelled");
+                } else if (waitsForSubagents) {
+                    await eventHandler?.finishOutstandingNativeSubagents("failed");
+                }
             } catch (error) {
                 logger.error("Failed to publish terminal compaction or subagent state during prompt cleanup", error);
             }
