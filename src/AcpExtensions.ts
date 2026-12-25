@@ -157,6 +157,8 @@ export type SessionSteerRequest = {
         steering?: {
             /** Leave idle input unconsumed so the host can own a normal prompt lifecycle. */
             idleBehavior?: "promptRequired";
+            /** While the running prompt only waits for its subagents, answer the input now, in a new turn of that prompt. */
+            joinSubagentWait?: true;
         };
     };
 }
