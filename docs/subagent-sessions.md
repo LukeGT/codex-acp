@@ -98,3 +98,16 @@ See [AIR extensions](air-extensions.md#native-subagent-sessions).
 ## Fallback
 
 Without either contract, the subagent lifecycle stays an ordinary ACP tool call. Child permission and elicitation requests stay on the root session.
+
+## Prompts that do not wait
+
+An ACP v1 AIR client gets the response to `session/prompt` only after the subagents ended. A prompt
+with `_meta.codex.waitForSubagents: false` gets it when its turn ends:
+
+```json
+{ "sessionId": "session-id", "prompt": [{ "type": "text", "text": "A note" }], "_meta": { "codex": { "waitForSubagents": false } } }
+```
+
+Use it for a message that the client sends on its own, such as a note about ended background work.
+Subagents that still run go on, keep sending updates and end on their own. A later prompt that
+waits also waits for them. They are finished when the session closes or Codex restarts.
