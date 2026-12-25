@@ -8,6 +8,13 @@ export const sessionId = "test-session-id";
 
 /** An AIR v1 prompt whose turn completed while its subagent `child-1` runs. */
 export async function startPromptWaitingForSubagent() {
+    const wait = await startPromptWithSubagent();
+    await wait.completeTurn(1);
+    return wait;
+}
+
+/** An AIR v1 prompt whose first turn still runs, as does its subagent `child-1`. */
+export async function startPromptWithSubagent() {
     const fixture = createCodexMockTestFixture();
     const sessionState = createTestSessionState({
         sessionId,
@@ -28,7 +35,7 @@ export async function startPromptWaitingForSubagent() {
     );
     vi.spyOn(agent, "getSessionState").mockReturnValue(sessionState);
 
-    const turns: Array<() => Promise<void>> = [];
+    const turns: Array<{end: (status: "completed" | "failed") => Promise<() => void>}> = [];
     const appServer = fixture.getCodexAppServerClient();
     const completions = new Map<string, Promise<unknown>>();
     appServer.turnStart = vi.fn().mockImplementation(async () => {
@@ -39,10 +46,12 @@ export async function startPromptWaitingForSubagent() {
         };
         let resolve!: (value: unknown) => void;
         completions.set(id, new Promise(r => { resolve = r; }));
-        turns.push(async () => {
-            const params = {threadId: sessionId, turn: {...turn, status: "completed" as const}};
-            await fixture.sendServerNotification({method: "turn/completed", params});
-            resolve(params);
+        turns.push({
+            end: async status => {
+                const params = {threadId: sessionId, turn: {...turn, status}};
+                await fixture.sendServerNotification({method: "turn/completed", params});
+                return () => resolve(params);
+            },
         });
         return {turn};
     });
@@ -101,8 +110,13 @@ export async function startPromptWaitingForSubagent() {
     await spawn("running");
     await activity();
     await drain();
-    await turns[0]!();
-    await drain();
+
+    /** Reports the end of a turn, and returns what lets its prompt go on from there. */
+    const endTurn = async (number: number, status: "completed" | "failed" = "completed") => {
+        const release = await turns[number - 1]!.end(status);
+        await drain();
+        return async () => { release(); await drain(); };
+    };
 
     return {
         fixture,
@@ -111,7 +125,8 @@ export async function startPromptWaitingForSubagent() {
         sessionState,
         prompt,
         isSettled: () => settled,
-        completeTurn: async (number: number) => { await turns[number - 1]!(); await drain(); },
+        endTurn,
+        completeTurn: async (number: number) => { await (await endTurn(number))(); },
         completeChild: async () => { await spawn("completed"); await drain(); },
         childStates,
         drain,

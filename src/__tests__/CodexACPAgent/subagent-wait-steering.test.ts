@@ -1,5 +1,5 @@
 import {describe, expect, it, vi} from "vitest";
-import {sessionId, startPromptWaitingForSubagent} from "./subagent-wait-test-utils";
+import {sessionId, startPromptWaitingForSubagent, startPromptWithSubagent} from "./subagent-wait-test-utils";
 
 const steer = (text: string, joinSubagentWait: boolean) => ({
     sessionId,
@@ -31,6 +31,36 @@ describe("steering a prompt that waits for its subagents", () => {
 
         await wait.completeTurn(2);
         await expect(wait.prompt).resolves.toMatchObject({stopReason: "end_turn"});
+    });
+
+    it.each([
+        ["the adapter saw the turn end", false],
+        ["the prompt started to wait", true],
+    ])("answers a message that arrives after Codex ended the turn and before %s", async (_case, endReported) => {
+        const wait = await startPromptWithSubagent();
+        wait.appServer.turnSteer = vi.fn().mockRejectedValue(new Error("no active turn to steer"));
+        let release = endReported ? await wait.endTurn(1) : undefined;
+        const steered = wait.agent.executeOrQueueSteeringRequest(steer("How is it going?", true));
+        await wait.drain();
+        release ??= await wait.endTurn(1);
+        await release();
+
+        await expect(steered).resolves.toEqual({outcome: "injected"});
+        expect(wait.appServer.turnStart).toHaveBeenCalledTimes(2);
+        await wait.completeTurn(2);
+        await wait.completeChild();
+        await expect(wait.prompt).resolves.toMatchObject({stopReason: "end_turn"});
+    });
+
+    it("leaves the message with the client when the ending turn failed", async () => {
+        const wait = await startPromptWithSubagent();
+        wait.appServer.turnSteer = vi.fn().mockRejectedValue(new Error("no active turn to steer"));
+        const steered = wait.agent.executeOrQueueSteeringRequest(steer("How is it going?", true));
+        await wait.drain();
+        await (await wait.endTurn(1, "failed"))();
+
+        await expect(steered).resolves.toEqual({outcome: "promptRequired", reason: "noRunningTurn"});
+        expect(wait.appServer.turnStart).toHaveBeenCalledTimes(1);
     });
 
     it.each([

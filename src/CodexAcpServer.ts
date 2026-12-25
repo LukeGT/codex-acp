@@ -564,6 +564,8 @@ interface ActivePrompt {
     currentTurn: TurnInterruptParams | null;
     /** Set while the prompt waits for the subagents of its completed turn. */
     joinSubagentWait: ((turn: SteeredTurn) => void) | null;
+    /** Settles when the prompt next reaches the point where it waits for subagents. */
+    nextSubagentWait: [Promise<void>, () => void];
     requestCancel: () => void;
     requestClose: () => void;
     complete: () => void;
@@ -4148,9 +4150,8 @@ export class CodexAcpServer {
             || activePrompt.inputKind.kind === "codexTurnCommand"
                 && (activePrompt.inputKind.name === "compact" || activePrompt.inputKind.name === "review"));
         // The turn of a waiting prompt has ended, so there is none to inject into.
-        if (params._meta?.steering?.joinSubagentWait === true
-            && await this.joinSubagentWait(params, clientUserMessageId)) {
-            logger.log("Steering session joined the subagent wait", {sessionId: params.sessionId});
+        const joins = params._meta?.steering?.joinSubagentWait === true;
+        if (joins && await this.joinSubagentWait(params, clientUserMessageId)) {
             return {outcome: "injected"};
         }
         const turnId = mustWait ? null : await this.getSteerableTurnId(sessionState);
@@ -4161,6 +4162,15 @@ export class CodexAcpServer {
                 logger.log("Steering session injected", {sessionId: params.sessionId, turnId});
                 return {outcome: "injected"};
             }
+        }
+        // Codex can end a turn before its prompt starts to wait: there is then no turn to inject into, nor a wait
+        // to join yet.
+        if (joins && !mustWait && activePrompt !== undefined && sessionState.subagents.hasOutstanding()) {
+            if (activePrompt.joinSubagentWait === null) {
+                await Promise.race([activePrompt.nextSubagentWait[0], activePrompt.completion]);
+                if (insertion?.signal.aborted) throw RequestError.requestCancelled();
+            }
+            if (await this.joinSubagentWait(params, clientUserMessageId)) return {outcome: "injected"};
         }
         return params._meta?.steering?.idleBehavior === "promptRequired"
             ? {outcome: "promptRequired", reason: "noRunningTurn"} : null;
@@ -4177,7 +4187,9 @@ export class CodexAcpServer {
         if (!join || this.availableCommands.classifyPrompt(params.prompt).kind !== "prompt") return false;
         const [started, resolveStarted] = createDeferred<boolean>();
         join({request: {sessionId: params.sessionId, prompt: params.prompt}, clientUserMessageId, started: resolveStarted});
-        return await started;
+        if (!await started) return false;
+        logger.log("Steering session joined the subagent wait", {sessionId: params.sessionId});
+        return true;
     }
 
     /**
@@ -4200,6 +4212,9 @@ export class CodexAcpServer {
                 joined.abort();
             };
         }
+        const [, reachWait] = activePrompt.nextSubagentWait;
+        activePrompt.nextSubagentWait = createDeferred<void>();
+        reachWait();
         try {
             await eventHandler.waitForNativeSubagents(AbortSignal.any([signal, joined.signal]));
         } finally {
@@ -5543,6 +5558,7 @@ export class CodexAcpServer {
             cancelRequested: false,
             currentTurn: null,
             joinSubagentWait: null,
+            nextSubagentWait: createDeferred<void>(),
             requestCancel: () => {
                 interactionAbortController.abort();
                 abortController.abort();

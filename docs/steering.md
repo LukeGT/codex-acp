@@ -32,8 +32,9 @@ turn. It can ask to be answered at once:
 
 The adapter then starts a turn with the message inside the waiting prompt and returns `injected`.
 The prompt ends once that turn ended and no subagent runs, and reports that turn's outcome. The
-subagent wait timeout starts again after it. When no prompt waits, and for slash commands, the
-option has no effect.
+subagent wait timeout starts again after it. A steer that arrives after Codex ended the turn, but
+before the prompt waits, is held until it does. When no prompt waits or is about to, and for slash
+commands, the option has no effect.
 
 ## Capability
 
