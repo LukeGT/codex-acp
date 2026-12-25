@@ -7,14 +7,14 @@ import {CodexSubagentEventRouter} from "../../subagents/CodexSubagentEventRouter
 export const sessionId = "test-session-id";
 
 /** An AIR v1 prompt whose turn completed while its subagent `child-1` runs. */
-export async function startPromptWaitingForSubagent() {
-    const wait = await startPromptWithSubagent();
+export async function startPromptWaitingForSubagent(promptMeta?: Record<string, unknown>) {
+    const wait = await startPromptWithSubagent(promptMeta);
     await wait.completeTurn(1);
     return wait;
 }
 
 /** An AIR v1 prompt whose first turn still runs, as does its subagent `child-1`. */
-export async function startPromptWithSubagent() {
+export async function startPromptWithSubagent(promptMeta?: Record<string, unknown>) {
     const fixture = createCodexMockTestFixture();
     const sessionState = createTestSessionState({
         sessionId,
@@ -103,7 +103,11 @@ export async function startPromptWithSubagent() {
             && event.args[0].update.sessionUpdate === "subagent_state_update")
         .map(event => event.args[0].update.state);
 
-    const prompt = agent.prompt({sessionId, prompt: [{type: "text", text: "Delegate work"}]});
+    const prompt = agent.prompt({
+        sessionId,
+        prompt: [{type: "text", text: "Delegate work"}],
+        ...(promptMeta === undefined ? {} : {_meta: promptMeta}),
+    });
     let settled = false;
     void prompt.finally(() => { settled = true; }).catch(() => {});
     await vi.waitFor(() => expect(appServer.turnStart).toHaveBeenCalled());
