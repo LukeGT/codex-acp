@@ -15,6 +15,7 @@ Set `CODEX_PATH` to run a different Codex binary, `minimumCodexVersion` in `pack
 - `APP_SERVER_LOGS` - directory for adapter logs.
 - `CODEX_ACP_APP_SERVER_CRASH_LIMIT` - how many crashes of the Codex app-server in the crash window stop its automatic restart (default `5`).
 - `CODEX_ACP_APP_SERVER_CRASH_WINDOW_MS` - the crash window in milliseconds (default `300000`, 5 minutes).
+- `CODEX_ACP_SUBAGENT_WAIT_TIMEOUT_MS` - how long a prompt waits for its subagents after its turn ended, before the adapter reports them as failed (default `600000`, 10 minutes; at most `2147483647`). Applies to ACP v1 AIR clients with native subagent sessions.
 - `CODEX_ACP_PROMPT_SUGGESTIONS` - set to `false` to turn off the predicted follow-up prompt for AIR. It costs one extra model call per turn on the session's model, mostly from cached context.
 
 ### Quick start
