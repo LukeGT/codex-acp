@@ -9,7 +9,7 @@ ACP v2 always uses the standard contract, including for Air clients.
 
 Without either contract, a subagent stays an ordinary tool call on the root session. See [Fallback](#fallback).
 
-On ACP v1, cancelling the root prompt interrupts active descendants and their foreground commands, even when the client displays them as ordinary tool calls. Commands already running in the background continue.
+On ACP v1, cancelling the root prompt interrupts active descendants and their foreground commands, even when the client displays them as ordinary tool calls. Commands already running in the background continue; with AIR async tasks, those of native child sessions are listed before a cancel ends the wait for them, so the client can stop them.
 
 ## Standard contract
 

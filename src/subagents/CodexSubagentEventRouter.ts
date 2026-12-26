@@ -338,6 +338,13 @@ export class CodexSubagentEventRouter {
         return [...closing.values()];
     }
 
+    /** The native subagent sessions that a cancel of the prompt ends. */
+    cancellingChildSessions(): ClosingChildSession[] {
+        return this.supported
+            ? [...this.children.keys()].flatMap(threadId => this.closingChildSession(threadId, "cancelled"))
+            : [];
+    }
+
     /** The ACP session ids of the native subagent sessions that have not ended. */
     childSessionIds(): string[] {
         return [...this.children.values()]
