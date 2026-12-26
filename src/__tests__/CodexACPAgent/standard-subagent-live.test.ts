@@ -124,6 +124,31 @@ describe("ACP v1 root cancellation", () => {
         expect(h.turnInterruptCalls()).toEqual([{threadId: sessionId, turnId}, {threadId: worker, turnId: "late"}]);
     });
 
+    it("lists a child's running command before the cancel marks the child cancelled", async () => {
+        const {prompt} = await delegate(air);
+        h.emit(onWorker(turnStarted("child-turn")));
+        h.emit(onWorker(itemStarted(commandExecutionItem("background"), "child-turn")));
+        h.emit(onWorker(tokenUsageUpdated("child-turn")));
+        h.emit(turnCompleted());
+        await flush(h);
+        vi.spyOn(h.appServer, "threadBackgroundTerminalsList").mockImplementation(async ({threadId}) => ({
+            data: threadId === worker ? [{itemId: "background", command: "sleep 12", processId: "background"}] : [],
+            nextCursor: null,
+        }));
+        const terminate = vi.spyOn(h.appServer, "threadBackgroundTerminalsTerminate").mockResolvedValue({terminated: true});
+
+        await h.cancel();
+        await expect(prompt).resolves.toMatchObject({stopReason: "cancelled"});
+
+        const updates = h.wireMessages.map(message => (message as {params?: {update?: {sessionUpdate?: string}}}).params?.update?.sessionUpdate);
+        expect(updates.indexOf("async_task_spawned")).toBeGreaterThanOrEqual(0);
+        expect(updates.indexOf("subagent_state_update")).toBeGreaterThan(updates.indexOf("async_task_spawned"));
+        expect(terminate).not.toHaveBeenCalled();
+        await expect(h.agent.extMethod(ASYNC_TASK_STOP_METHOD, {sessionId, asyncTaskId: `${worker}:background`}))
+            .resolves.toEqual({stopped: true});
+        expect(terminate).toHaveBeenCalledExactlyOnceWith({threadId: worker, processId: "background"});
+    });
+
     it.each(["session/cancel", "request abort"])("cancels the AIR wait after the parent finishes (%s)", async method => {
         const controller = new AbortController();
         const {prompt} = await delegate(air, controller.signal);

@@ -538,6 +538,11 @@ export class CodexEventHandler {
 
     async finishOutstandingNativeSubagents(state: SubagentState): Promise<void> {
         await this.finishOutstandingCompactions(state === "cancelled" ? "cancelled" : "failed");
+        if (state === "cancelled") {
+            // These children end without their turns' ends: list their commands first, so the client can stop them.
+            await Promise.all(this.subagents.cancellingChildSessions().map(child =>
+                this.sessionState.asyncTasks.reconcile(child.threadId, child.sessionId)));
+        }
         await this.subagents.finishOutstanding(state);
     }
 
