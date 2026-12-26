@@ -97,6 +97,16 @@ export type ClosingChildSession = {
 /** Owns native lifecycle, child routing, waiting, and legacy activity deduplication. */
 export class CodexSubagentEventRouter {
     private static readonly DEFAULT_WAIT_TIMEOUT_MS = 10 * 60 * 1000;
+    /** The longest delay that `setTimeout` takes. A longer one fires at once. */
+    private static readonly MAX_WAIT_TIMEOUT_MS = 2 ** 31 - 1;
+
+    /** How long a prompt waits for its subagents: `CODEX_ACP_SUBAGENT_WAIT_TIMEOUT_MS`, else 10 minutes. */
+    static waitTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
+        const value = Number(env["CODEX_ACP_SUBAGENT_WAIT_TIMEOUT_MS"]);
+        return Number.isFinite(value) && value > 0
+            ? Math.min(value, CodexSubagentEventRouter.MAX_WAIT_TIMEOUT_MS)
+            : CodexSubagentEventRouter.DEFAULT_WAIT_TIMEOUT_MS;
+    }
 
     private readonly children = new Map<string, NativeSubagent>();
     private readonly pendingSpawns = new Map<string, PendingSubagent>();
@@ -372,7 +382,7 @@ export class CodexSubagentEventRouter {
     /** The caller finalizes pending child updates before closing timed-out sessions. */
     async wait(
         signal: AbortSignal,
-        timeoutMs = CodexSubagentEventRouter.DEFAULT_WAIT_TIMEOUT_MS,
+        timeoutMs = CodexSubagentEventRouter.waitTimeoutMs(),
     ): Promise<"settled" | "aborted" | "timed_out"> {
         const deadline = Date.now() + timeoutMs;
         while (this.hasOutstanding()) {
