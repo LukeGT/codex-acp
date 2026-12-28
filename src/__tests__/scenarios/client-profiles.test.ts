@@ -444,11 +444,13 @@ describe("subagents", () => {
         ]);
     });
 
-    it("air: gets no child update after the child ends", () => {
+    it("air: gets only the output and exit of a command after the child ends", () => {
         expect(timeline("air", "late-subagent-update")).toEqual([
             "session-1 subagent_spawned child-thread",
             "child-thread tool_call child-cmd",
             "session-1 subagent_state_update child-thread",
+            "child-thread tool_call_update child-cmd",
+            "child-thread tool_call_update child-cmd",
         ]);
     });
 
