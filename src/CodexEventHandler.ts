@@ -368,7 +368,8 @@ export class CodexEventHandler {
         const failure = willRetry
             ? this.recordRetryWarning(notification.params, false)
             : this.recordTypedSessionFailure(turnId, error, false);
-        await this.publishUpdate(this.createSessionFailureUpdate(failure));
+        // A subagent that outlived its prompt reports its errors on its own session.
+        await this.publishUpdate(this.createSessionFailureUpdate(failure), this.subagents.notificationSessionId(notification));
     }
 
     async flushPendingErrors(): Promise<void> {

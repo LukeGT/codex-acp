@@ -20,6 +20,22 @@ A session cancellation or close interrupts the work. An individual request cance
 stop an input before dispatch. After dispatch, insertion decides the response; cancelling
 that request does not interrupt the existing turn.
 
+## Messages while a prompt waits for subagents
+
+An ACP v1 AIR client with native subagent sessions gets its `session/prompt` response only after
+the subagents ended, also when the root turn ended earlier. A steer in that time finds no running
+turn. It can ask to be answered at once:
+
+```json
+{ "_meta": { "steering": { "idleBehavior": "promptRequired", "joinSubagentWait": true } } }
+```
+
+The adapter then starts a turn with the message inside the waiting prompt and returns `injected`.
+The prompt ends once that turn ended and no subagent runs, and reports that turn's outcome. The
+subagent wait timeout starts again after it. A steer that arrives after Codex ended the turn, but
+before the prompt waits, is held until it does. When no prompt waits or is about to, and for slash
+commands, the option has no effect.
+
 ## Capability
 
 The adapter advertises steering in the `initialize` response as
