@@ -278,8 +278,11 @@ export class CodexSubagentEventRouter {
 
     shouldIgnore(notification: ServerNotification): boolean {
         const threadId = (notification.params as {threadId?: unknown}).threadId;
+        // A command can outlive its subagent's turn, and its output and exit status still have to reach the client.
+        const command = notification.method === "item/commandExecution/outputDelta"
+            || (notification.method === "item/completed" && notification.params.item.type === "commandExecution");
         const ignored = typeof threadId === "string"
-            && (this.children.get(threadId)?.terminalState !== undefined
+            && ((!command && this.children.get(threadId)?.terminalState !== undefined)
                 || this.terminalPendingSpawns.has(threadId));
         if (ignored) logger.log(`Ignoring update for terminal subagent ${threadId}`);
         return ignored;
