@@ -4217,6 +4217,7 @@ export class CodexAcpServer {
         sessionState: SessionState,
         eventHandler: CodexEventHandler,
         signal: AbortSignal,
+        appServerLost: AbortSignal,
     ): Promise<SteeredTurn | null> {
         const joined = new AbortController();
         let steered: SteeredTurn | null = null;
@@ -4231,11 +4232,34 @@ export class CodexAcpServer {
         activePrompt.nextSubagentWait = createDeferred<void>();
         reachWait();
         try {
-            await eventHandler.waitForNativeSubagents(AbortSignal.any([signal, joined.signal]));
+            const subagentSignal = AbortSignal.any([signal, joined.signal]);
+            // A cancel does not end the wait for a running turn: its interrupt needs the prompt still active.
+            const turnSignal = AbortSignal.any([activePrompt.signal, appServerLost, joined.signal]);
+            do {
+                await eventHandler.waitForNativeSubagents(subagentSignal);
+            } while (await this.waitForCodexTurn(sessionState.sessionId, turnSignal));
         } finally {
             activePrompt.joinSubagentWait = null;
         }
         return steered;
+    }
+
+    /**
+     * Waits for a running turn that Codex started itself, as it does with a subagent's result.
+     *
+     * @returns false if there was none to wait for.
+     */
+    private async waitForCodexTurn(sessionId: string, signal: AbortSignal): Promise<boolean> {
+        const client = this.codexAcpClient.appServerClient;
+        const turnId = client.runningTurnId(sessionId);
+        if (turnId === undefined || signal.aborted) return false;
+        try {
+            await client.waitForRunningTurn(sessionId, turnId, signal);
+        } catch (error) {
+            if (signal.aborted) return false;
+            throw error;
+        }
+        return true;
     }
 
     /**
@@ -6518,7 +6542,7 @@ export class CodexAcpServer {
                     await promptEventHandler.finishOutstandingCompactions(
                         turn.status === "interrupted" ? "cancelled" : "failed", params.sessionId);
                 } else if (turn.status === "completed") {
-                    const steered = await this.waitForSubagentsOrMessage(activePrompt, sessionState, promptEventHandler, subagentWaitSignal);
+                    const steered = await this.waitForSubagentsOrMessage(activePrompt, sessionState, promptEventHandler, subagentWaitSignal, appServerLost.signal);
                     try {
                         if (activePrompt.interactionSignal.aborted) return cancelledPromptResponse();
                         this.throwIfSubagentWaitLost(appServerLost.signal, sessionState, promptGeneration);
