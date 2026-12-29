@@ -7,14 +7,14 @@ import {CodexSubagentEventRouter} from "../../subagents/CodexSubagentEventRouter
 export const sessionId = "test-session-id";
 
 /** An AIR v1 prompt whose turn completed while its subagent `child-1` runs. */
-export async function startPromptWaitingForSubagent(promptMeta?: Record<string, unknown>) {
-    const wait = await startPromptWithSubagent(promptMeta);
+export async function startPromptWaitingForSubagent(promptMeta?: Record<string, unknown>, airCapabilities?: string[]) {
+    const wait = await startPromptWithSubagent(promptMeta, airCapabilities);
     await wait.completeTurn(1);
     return wait;
 }
 
 /** An AIR v1 prompt whose first turn still runs, as does its subagent `child-1`. */
-export async function startPromptWithSubagent(promptMeta?: Record<string, unknown>) {
+export async function startPromptWithSubagent(promptMeta?: Record<string, unknown>, airCapabilities: string[] = []) {
     const fixture = createCodexMockTestFixture();
     const sessionState = createTestSessionState({
         sessionId,
@@ -24,7 +24,7 @@ export async function startPromptWithSubagent(promptMeta?: Record<string, unknow
     const agent = fixture.getCodexAcpAgent();
     await agent.initialize({
         protocolVersion: 1,
-        clientCapabilities: {_meta: {jetbrains: {air: {version: 1, capabilities: ["nativeSubagentSessions"]}}}},
+        clientCapabilities: {_meta: {jetbrains: {air: {version: 1, capabilities: ["nativeSubagentSessions", ...airCapabilities]}}}},
     });
     sessionState.subagents = new CodexSubagentEventRouter(
         sessionId,

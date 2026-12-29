@@ -97,6 +97,7 @@ import type {
     Turn,
     TurnInterruptParams,
     TurnStatus,
+    TurnCompletedNotification,
     UserInput
 } from "./app-server/v2";
 import type {RateLimitsMap} from "./RateLimitsMap";
@@ -6290,9 +6291,12 @@ export class CodexAcpServer {
                 await this.publishTitleForUserMessage(sessionState, params.prompt);
             };
             let notificationFailed = false;
+            // Set while the prompt waits after a turn of its own: a turn Codex starts then is one of the prompt's.
+            let releaseCodexTurnCapture: (() => void) | null = null;
             await promptClient.subscribeToSessionEvents(params.sessionId,
                 async (event) => {
-                    const duringTurn = promptNotificationsActive;
+                    const duringTurn = promptNotificationsActive
+                        || releaseCodexTurnCapture !== null && sessionState.currentTurnId !== null;
                     // The handler clears the turn ID. Later events belong to the session, even during plan approval.
                     if (event.method === "turn/completed" && event.params.threadId === sessionState.sessionId
                         && event.params.turn.id === sessionState.currentTurnId) {
@@ -6542,11 +6546,32 @@ export class CodexAcpServer {
                     await promptEventHandler.finishOutstandingCompactions(
                         turn.status === "interrupted" ? "cancelled" : "failed", params.sessionId);
                 } else if (turn.status === "completed") {
-                    const steered = await this.waitForSubagentsOrMessage(activePrompt, sessionState, promptEventHandler, subagentWaitSignal, appServerLost.signal);
+                    // A turn that Codex starts itself can fail: that fails the prompt, like a turn of its own.
+                    const codexTurnFailed = new AbortController();
+                    let failedTurn: TurnCompletedNotification | null = null;
+                    releaseCodexTurnCapture = promptClient.appServerClient.captureTurnCompletions(params.sessionId, event => {
+                        if (event.turn.status !== "failed") return;
+                        failedTurn = event;
+                        codexTurnFailed.abort();
+                    });
+                    let steered: SteeredTurn | null;
+                    try {
+                        steered = await this.waitForSubagentsOrMessage(activePrompt, sessionState, promptEventHandler,
+                            AbortSignal.any([subagentWaitSignal, codexTurnFailed.signal]), appServerLost.signal);
+                    } finally {
+                        releaseCodexTurnCapture();
+                        releaseCodexTurnCapture = null;
+                    }
                     try {
                         if (activePrompt.interactionSignal.aborted) return cancelledPromptResponse();
                         this.throwIfSubagentWaitLost(appServerLost.signal, sessionState, promptGeneration);
                         await promptClient.waitForSessionNotifications(params.sessionId);
+                        // Assigned in the capture, which narrowing does not see.
+                        const failed = failedTurn as TurnCompletedNotification | null;
+                        if (failed !== null) {
+                            turnCompleted = failed;
+                            return await finishModelTurn(failed.turn);
+                        }
                         if (steered !== null) {
                             await promptEventHandler.flushPendingErrors();
                             const next = await runTurnWithinPrompt(steered.request, steered.clientUserMessageId, () => {
