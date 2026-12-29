@@ -6782,11 +6782,12 @@ export class CodexAcpServer {
     }
 
     /**
-     * The wait for native subagents ended because the app-server died while some still ran: the prompt fails with the
-     * exit. A turn that completed before the app-server died, with no subagent left, still ends normally.
+     * The wait after a turn ended because the app-server died while subagents or a turn of Codex's own still ran: the
+     * prompt fails with the exit. With neither left, a turn that completed before the death still ends normally.
      */
     private throwIfSubagentWaitLost(lost: AbortSignal, sessionState: SessionState, generation: number): void {
-        if (this.recovery === null || !lost.aborted || !sessionState.subagents.hasOutstanding()) return;
+        if (this.recovery === null || !lost.aborted) return;
+        if (!sessionState.subagents.hasOutstanding() && sessionState.codexReportedRunningTurnId === null) return;
         throw this.recovery.errorForGeneration(generation);
     }
 
