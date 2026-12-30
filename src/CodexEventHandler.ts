@@ -364,11 +364,17 @@ export class CodexEventHandler {
         this.recordV2TurnError(notification);
         await this.finishCompactionsForNotification(notification);
         const {error, turnId, willRetry} = notification.params;
-        if (this.isAuthenticationRequiredError(error.codexErrorInfo)) return;
+        const loginRefused = this.isAuthenticationRequiredError(error.codexErrorInfo);
+        // A retried login usually succeeds. One that is given up on ends a turn that no prompt may be there to fail.
+        if (loginRefused && willRetry) return;
         const failure = willRetry
             ? this.recordRetryWarning(notification.params, false)
-            : this.recordTypedSessionFailure(turnId, error, false);
-        await this.publishUpdate(this.createSessionFailureUpdate(failure));
+            : loginRefused
+                // Titled like the prompt's error, without the provider's details.
+                ? this.recordSessionFailure("auth_required", turnId, "error", "Authentication required", undefined, false)
+                : this.recordTypedSessionFailure(turnId, error, false);
+        // A subagent that outlived its prompt reports its errors on its own session.
+        await this.publishUpdate(this.createSessionFailureUpdate(failure), this.subagents.notificationSessionId(notification));
     }
 
     async flushPendingErrors(): Promise<void> {

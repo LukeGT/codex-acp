@@ -1305,7 +1305,7 @@ export class CodexAppServerClient {
         return created;
     }
 
-    private captureTurnCompletions(threadId: string, capture: (event: TurnCompletedNotification) => void): () => void {
+    captureTurnCompletions(threadId: string, capture: (event: TurnCompletedNotification) => void): () => void {
         const captures = this.turnCompletionCaptures.get(threadId) ?? new Set<(event: TurnCompletedNotification) => void>();
         captures.add(capture);
         this.turnCompletionCaptures.set(threadId, captures);

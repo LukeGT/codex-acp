@@ -639,6 +639,53 @@ describe("CodexEventHandler - auth error events", () => {
         expect(JSON.stringify(updates)).not.toContain("secret late details");
     });
 
+    it.each([
+        ["a refused login", "unauthorized" as const, false, 1],
+        ["an HTTP 401", {responseStreamDisconnected: {httpStatusCode: 401}}, false, 1],
+        ["a retried HTTP 401", {responseStreamDisconnected: {httpStatusCode: 401}}, true, 0],
+    ])("publishes %s of a turn no prompt owns only once it is given up on", async (_name, codexErrorInfo, willRetry, failures) => {
+        const mockFixture = createCodexMockTestFixture();
+        const codexAcpAgent = mockFixture.getCodexAcpAgent();
+        const codexAppServerClient = mockFixture.getCodexAppServerClient();
+        const sessionState = createTestSessionState({sessionId: "idle-auth-session", account: {type: "apiKey"}});
+        await codexAcpAgent.initialize({
+            protocolVersion: acp.PROTOCOL_VERSION,
+            clientCapabilities: typedFailureCapabilities,
+        });
+        vi.spyOn(codexAcpAgent, "getSessionState").mockReturnValue(sessionState);
+        vi.spyOn(codexAppServerClient, "turnStart").mockResolvedValue({turn: createTurn("inProgress", "prompt-turn")});
+        vi.spyOn(codexAppServerClient, "awaitTurnCompleted").mockResolvedValue({
+            threadId: sessionState.sessionId,
+            turn: createTurn("completed", "prompt-turn"),
+        });
+        await codexAcpAgent.prompt({sessionId: sessionState.sessionId, prompt: [{type: "text", text: "go"}]});
+        mockFixture.clearAcpConnectionDump();
+
+        mockFixture.sendServerNotification({
+            method: "error",
+            params: {
+                threadId: sessionState.sessionId,
+                turnId: "own-turn",
+                willRetry,
+                error: {message: "secret details", codexErrorInfo, additionalDetails: null, misalignment: null},
+            },
+        });
+        await mockFixture.getCodexAcpClient().waitForSessionNotifications(sessionState.sessionId);
+
+        const updates = mockFixture.getAcpConnectionEvents([]).map(event => event.args[0].update);
+        expect(updates).toEqual(Array.from({length: failures}, () => ({
+            sessionUpdate: "session_info_update",
+            _meta: {jetbrains: {air: {version: 1, sessionFailure: {
+                id: "own-turn:error",
+                revision: 1,
+                category: "access",
+                severity: "error",
+                title: "Authentication required",
+                actions: ["login"],
+            }}}},
+        })));
+    });
+
     it("publishes a retrying late idle error as a typed warning", async () => {
         const mockFixture = createCodexMockTestFixture();
         const codexAcpAgent = mockFixture.getCodexAcpAgent();

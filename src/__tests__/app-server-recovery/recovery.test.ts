@@ -345,6 +345,42 @@ describe("app-server recovery", () => {
         expect(JSON.stringify(response._meta)).toContain("Connection to Codex was lost.");
     });
 
+    it("fails a prompt whose app-server dies while it waits for a turn Codex started itself", async () => {
+        const fixture = createRecoveryFixture();
+        await initialize(fixture, true, {_meta: {jetbrains: {air: {version: 1, capabilities: ["sessionFailure", "nativeSubagentSessions"]}}}});
+        const {sessionId} = await fixture.agent.newSession({cwd: "/work", mcpServers: []});
+        const {prompt} = await startTurn(fixture, sessionId);
+        const subagent = (status: "running" | "completed") => fixture.current().rpc.notify({
+            method: status === "running" ? "item/started" : "item/completed",
+            params: {
+                threadId: sessionId,
+                turnId: "turn-1",
+                item: {
+                    type: "collabAgentToolCall", id: "spawn", tool: "spawnAgent",
+                    status: status === "running" ? "inProgress" : "completed", senderThreadId: sessionId,
+                    receiverThreadIds: ["child-1"], prompt: "Child task", model: null, reasoningEffort: null,
+                    agentsStates: {"child-1": {status, message: null}},
+                },
+            },
+        });
+        subagent("running");
+        completeTurn(fixture, sessionId);
+        fixture.current().rpc.notify({
+            method: "turn/started",
+            params: {threadId: sessionId, turn: {id: "own-turn", items: [], status: "inProgress", error: null}},
+        });
+        subagent("completed");
+        let settled = false;
+        void prompt.finally(() => { settled = true; });
+        await new Promise(resolve => setTimeout(resolve, 20));
+        expect(settled).toBe(false);
+
+        await fixture.kill();
+
+        const response = await prompt;
+        expect(JSON.stringify(response._meta)).toContain("Connection to Codex was lost.");
+    });
+
     it("answers cancelled when the client cancelled before the app-server died", async () => {
         const fixture = createRecoveryFixture();
         const sessionId = await openSession(fixture);
