@@ -97,6 +97,7 @@ import type {
     Turn,
     TurnInterruptParams,
     TurnStatus,
+    TurnCompletedNotification,
     UserInput
 } from "./app-server/v2";
 import type {RateLimitsMap} from "./RateLimitsMap";
@@ -4217,6 +4218,7 @@ export class CodexAcpServer {
         sessionState: SessionState,
         eventHandler: CodexEventHandler,
         signal: AbortSignal,
+        appServerLost: AbortSignal,
     ): Promise<SteeredTurn | null> {
         const joined = new AbortController();
         let steered: SteeredTurn | null = null;
@@ -4231,11 +4233,34 @@ export class CodexAcpServer {
         activePrompt.nextSubagentWait = createDeferred<void>();
         reachWait();
         try {
-            await eventHandler.waitForNativeSubagents(AbortSignal.any([signal, joined.signal]));
+            const subagentSignal = AbortSignal.any([signal, joined.signal]);
+            // A cancel does not end the wait for a running turn: its interrupt needs the prompt still active.
+            const turnSignal = AbortSignal.any([activePrompt.signal, appServerLost, joined.signal]);
+            do {
+                await eventHandler.waitForNativeSubagents(subagentSignal);
+            } while (await this.waitForCodexTurn(sessionState.sessionId, turnSignal));
         } finally {
             activePrompt.joinSubagentWait = null;
         }
         return steered;
+    }
+
+    /**
+     * Waits for a running turn that Codex started itself, as it does with a subagent's result.
+     *
+     * @returns false if there was none to wait for.
+     */
+    private async waitForCodexTurn(sessionId: string, signal: AbortSignal): Promise<boolean> {
+        const client = this.codexAcpClient.appServerClient;
+        const turnId = client.runningTurnId(sessionId);
+        if (turnId === undefined || signal.aborted) return false;
+        try {
+            await client.waitForRunningTurn(sessionId, turnId, signal);
+        } catch (error) {
+            if (signal.aborted) return false;
+            throw error;
+        }
+        return true;
     }
 
     /**
@@ -6266,9 +6291,12 @@ export class CodexAcpServer {
                 await this.publishTitleForUserMessage(sessionState, params.prompt);
             };
             let notificationFailed = false;
+            // Set while the prompt waits after a turn of its own: a turn Codex starts then is one of the prompt's.
+            let releaseCodexTurnCapture: (() => void) | null = null;
             await promptClient.subscribeToSessionEvents(params.sessionId,
                 async (event) => {
-                    const duringTurn = promptNotificationsActive;
+                    const duringTurn = promptNotificationsActive
+                        || releaseCodexTurnCapture !== null && sessionState.currentTurnId !== null;
                     // The handler clears the turn ID. Later events belong to the session, even during plan approval.
                     if (event.method === "turn/completed" && event.params.threadId === sessionState.sessionId
                         && event.params.turn.id === sessionState.currentTurnId) {
@@ -6518,11 +6546,32 @@ export class CodexAcpServer {
                     await promptEventHandler.finishOutstandingCompactions(
                         turn.status === "interrupted" ? "cancelled" : "failed", params.sessionId);
                 } else if (turn.status === "completed") {
-                    const steered = await this.waitForSubagentsOrMessage(activePrompt, sessionState, promptEventHandler, subagentWaitSignal);
+                    // A turn that Codex starts itself can fail: that fails the prompt, like a turn of its own.
+                    const codexTurnFailed = new AbortController();
+                    let failedTurn: TurnCompletedNotification | null = null;
+                    releaseCodexTurnCapture = promptClient.appServerClient.captureTurnCompletions(params.sessionId, event => {
+                        if (event.turn.status !== "failed") return;
+                        failedTurn = event;
+                        codexTurnFailed.abort();
+                    });
+                    let steered: SteeredTurn | null;
+                    try {
+                        steered = await this.waitForSubagentsOrMessage(activePrompt, sessionState, promptEventHandler,
+                            AbortSignal.any([subagentWaitSignal, codexTurnFailed.signal]), appServerLost.signal);
+                    } finally {
+                        releaseCodexTurnCapture();
+                        releaseCodexTurnCapture = null;
+                    }
                     try {
                         if (activePrompt.interactionSignal.aborted) return cancelledPromptResponse();
                         this.throwIfSubagentWaitLost(appServerLost.signal, sessionState, promptGeneration);
                         await promptClient.waitForSessionNotifications(params.sessionId);
+                        // Assigned in the capture, which narrowing does not see.
+                        const failed = failedTurn as TurnCompletedNotification | null;
+                        if (failed !== null) {
+                            turnCompleted = failed;
+                            return await finishModelTurn(failed.turn);
+                        }
                         if (steered !== null) {
                             await promptEventHandler.flushPendingErrors();
                             const next = await runTurnWithinPrompt(steered.request, steered.clientUserMessageId, () => {
@@ -6733,11 +6782,12 @@ export class CodexAcpServer {
     }
 
     /**
-     * The wait for native subagents ended because the app-server died while some still ran: the prompt fails with the
-     * exit. A turn that completed before the app-server died, with no subagent left, still ends normally.
+     * The wait after a turn ended because the app-server died while subagents or a turn of Codex's own still ran: the
+     * prompt fails with the exit. With neither left, a turn that completed before the death still ends normally.
      */
     private throwIfSubagentWaitLost(lost: AbortSignal, sessionState: SessionState, generation: number): void {
-        if (this.recovery === null || !lost.aborted || !sessionState.subagents.hasOutstanding()) return;
+        if (this.recovery === null || !lost.aborted) return;
+        if (!sessionState.subagents.hasOutstanding() && sessionState.codexReportedRunningTurnId === null) return;
         throw this.recovery.errorForGeneration(generation);
     }
 
