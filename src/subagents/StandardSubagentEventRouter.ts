@@ -991,6 +991,8 @@ export class StandardSubagentEventRouter implements SubagentEventRouter {
         await this.session.update({sessionUpdate: "subagent_update", sessionId: child.sessionId, state}, child.parentSessionId);
     }
 
+    /** A cancel ends no standard child here: each ends with its own turn. */
+    cancellingChildSessions(): ClosingChildSession[] { return []; }
     childSessionIds(): string[] { return [...this.children.values()].map(child => child.sessionId); }
     isNativeSubagentThread(threadId: string): boolean { return this.children.has(threadId); }
     shouldIgnore(): boolean { return false; }
