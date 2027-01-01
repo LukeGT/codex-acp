@@ -448,6 +448,12 @@ const NO_ACTIVE_TURN_RETRY_DELAYS_MS = [25, 50, 100, 200, 400];
 /** How long `session/rewind` waits for the interrupted turns of the session's subagents to end. */
 const SUBAGENT_STOP_TIMEOUT_MS = 10_000;
 const SUBAGENT_STOP_POLL_MS = 25;
+/**
+ * How long a prompt waits for Codex to start its turn with a subagent's result. Measured against a local model API, it
+ * typically starts a few ms after the wait begins, and 688 ms after it at most on a heavily loaded machine. Where no
+ * turn comes after all, the prompt ends this much later; a turn that starts later still runs, outside the prompt.
+ */
+const CODEX_REPLY_START_TIMEOUT_MS = 1_000;
 const AUTH_STATUS_QUERY_TIMEOUT_MS = 100;
 
 function foregroundFromThreadStatus(status?: Thread["status"]): boolean | "unknown" {
@@ -4222,7 +4228,7 @@ export class CodexAcpServer {
     ): Promise<SteeredTurn | null> {
         const joined = new AbortController();
         let steered: SteeredTurn | null = null;
-        if (sessionState.subagents.hasOutstanding()) {
+        if (sessionState.subagents.hasOutstanding() || sessionState.subagents.isReplyOwed()) {
             activePrompt.joinSubagentWait = turn => {
                 activePrompt.joinSubagentWait = null;
                 steered = turn;
@@ -4238,11 +4244,23 @@ export class CodexAcpServer {
             const turnSignal = AbortSignal.any([activePrompt.signal, appServerLost, joined.signal]);
             do {
                 await eventHandler.waitForNativeSubagents(subagentSignal);
+                await this.waitForCodexReply(sessionState, subagentSignal);
             } while (await this.waitForCodexTurn(sessionState.sessionId, turnSignal));
         } finally {
             activePrompt.joinSubagentWait = null;
         }
         return steered;
+    }
+
+    /** Waits for Codex to start its turn with a subagent's result, so that the reply is part of the prompt's turn. */
+    private async waitForCodexReply(sessionState: SessionState, signal: AbortSignal): Promise<void> {
+        if (!sessionState.subagents.isReplyOwed()) return;
+        // The turn has its answer by now, so a failed read must not fail the prompt.
+        const wakes = this.codexAcpClient.wakesOnAgentMessages(sessionState.cwd).catch(error => {
+            logger.error("Failed to read whether Codex wakes for agent messages", error);
+            return false;
+        });
+        await sessionState.subagents.waitForReply(wakes, signal, CODEX_REPLY_START_TIMEOUT_MS);
     }
 
     /**
@@ -6787,7 +6805,8 @@ export class CodexAcpServer {
      */
     private throwIfSubagentWaitLost(lost: AbortSignal, sessionState: SessionState, generation: number): void {
         if (this.recovery === null || !lost.aborted) return;
-        if (!sessionState.subagents.hasOutstanding() && sessionState.codexReportedRunningTurnId === null) return;
+        if (!sessionState.subagents.hasOutstanding() && !sessionState.subagents.isReplyOwed()
+            && sessionState.codexReportedRunningTurnId === null) return;
         throw this.recovery.errorForGeneration(generation);
     }
 

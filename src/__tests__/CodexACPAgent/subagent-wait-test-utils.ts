@@ -96,7 +96,8 @@ export async function startPromptWithSubagent(promptMeta?: Record<string, unknow
     });
     const drain = async () => {
         await fixture.getCodexAcpClient().waitForSessionNotifications(sessionId);
-        await new Promise(resolve => setTimeout(resolve, 0));
+        // Not a timeout, which a test may hold back with fake timers.
+        await new Promise(resolve => setImmediate(resolve));
     };
     const childStates = () => fixture.getAcpConnectionEvents([])
         .filter(event => event.method === "sessionUpdate"

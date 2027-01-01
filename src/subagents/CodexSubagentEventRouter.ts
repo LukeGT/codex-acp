@@ -102,6 +102,9 @@ export class CodexSubagentEventRouter {
     private readonly pendingSpawns = new Map<string, PendingSubagent>();
     private readonly terminalPendingSpawns = new Map<string, EndedSpawn>();
     private readonly waiters = new Set<() => void>();
+    /** A direct child's turn ended, and Codex has not yet started a root turn that can take its result. */
+    private replyOwed = false;
+    private onRootTurn: (() => void) | null = null;
     private readonly materializationWaiters = new Map<string, Set<(sessionId: string | null) => void>>();
     private readonly replayQueue: ServerNotification[] = [];
     private readonly activeLegacyActivities = new Set<string>();
@@ -156,6 +159,10 @@ export class CodexSubagentEventRouter {
             if (this.pendingSpawns.has(threadId)) this.appliedSettings.add(notification.params);
         }
         if (notification.method === "turn/started") {
+            if (notification.params.threadId === this.rootSessionId) {
+                this.replyOwed = false;
+                this.onRootTurn?.();
+            }
             const childTurn = this.isKnownChild(notification.params.threadId);
             // A follow-up can start a new turn of an ended child with no collaboration item that reports it.
             if (childTurn) await this.reopen(notification.params.threadId);
@@ -173,6 +180,8 @@ export class CodexSubagentEventRouter {
                 if (state !== "completed") await this.finishOutstanding(state);
             }
             else {
+                // An interrupted child sends no result, and a nested one sends it to its own parent.
+                if (state !== "cancelled" && this.spawnedByRoot(notification.params.threadId)) this.replyOwed = true;
                 if (this.pendingSpawns.has(notification.params.threadId)) {
                     this.finishPending(notification.params.threadId);
                 }
@@ -216,6 +225,10 @@ export class CodexSubagentEventRouter {
             return hasNativeRepresentation;
         }
         if (item.type !== "collabAgentToolCall") return false;
+
+        // A root turn that waited for a child sends its result to the model itself.
+        if (item.tool === "wait" && notification.method === "item/completed"
+            && notification.params.threadId === this.rootSessionId) this.replyOwed = false;
 
         // These tools start a turn of an idle child. A `sendMessage` only queues the message and starts no turn.
         if (item.tool === "resumeAgent" || item.tool === "sendInput" || item.tool === "followupTask") {
@@ -409,6 +422,38 @@ export class CodexSubagentEventRouter {
         return "settled";
     }
 
+    /** Whether Codex can still start a turn with the result of a child. */
+    isReplyOwed(): boolean {
+        return this.replyOwed;
+    }
+
+    /**
+     * Waits for the root turn that Codex starts with a child's result. Codex announces no such turn and does not say
+     * when it starts none, so the wait gives up after `timeoutMs`, or once `wakes` says that none can come. An abort
+     * ends the wait and leaves the reply owed.
+     */
+    async waitForReply(wakes: Promise<boolean>, signal: AbortSignal, timeoutMs: number): Promise<void> {
+        if (!this.replyOwed || signal.aborted) return;
+        await new Promise<void>(resolve => {
+            const done = () => {
+                clearTimeout(timeout);
+                signal.removeEventListener("abort", done);
+                this.onRootTurn = null;
+                resolve();
+            };
+            const giveUp = () => {
+                this.replyOwed = false;
+                done();
+            };
+            const timeout = setTimeout(giveUp, timeoutMs);
+            signal.addEventListener("abort", done, {once: true});
+            this.onRootTurn = done;
+            void wakes.then(wake => {
+                if (!wake && !signal.aborted) giveUp();
+            });
+        });
+    }
+
     async finishOutstanding(state: SubagentState): Promise<void> {
         this.earlyThreadModels.clear();
         this.spawnsInFlight.clear();
@@ -418,6 +463,13 @@ export class CodexSubagentEventRouter {
         for (const childSessionId of [...this.children.keys()].reverse()) {
             await this.finish(childSessionId, state);
         }
+    }
+
+    private spawnedByRoot(threadId: string): boolean {
+        const child = this.children.get(threadId)
+            ?? this.pendingSpawns.get(threadId)
+            ?? this.terminalPendingSpawns.get(threadId);
+        return child?.parentThreadId === this.rootSessionId;
     }
 
     private isKnownChild(threadId: string): boolean {
