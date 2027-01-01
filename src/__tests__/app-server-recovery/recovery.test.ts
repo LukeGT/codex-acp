@@ -5,7 +5,7 @@ import {ConnectionError, ConnectionErrors, ResponseError} from "vscode-jsonrpc/n
 import {createRecoveryFixture, defaultAnswer, initialize, MODEL, type RecoveryFixture, requestsOf} from "./recovery-fixture";
 import {AppServerRecovery} from "../../app-server-recovery/AppServerRecovery";
 import {type AcpV2ClientConnection, AcpV2Connection} from "../../ACPSessionConnection";
-import type {CodexAcpClient} from "../../CodexAcpClient";
+import {CodexAcpClient} from "../../CodexAcpClient";
 import {createSymlinkedMacWorkspace, stubGatewayModelListing} from "../acp-test-utils";
 
 const resumed = (id: string) => ({
@@ -342,6 +342,76 @@ describe("app-server recovery", () => {
 
         const response = await prompt;
         expect(response.stopReason).toBe("end_turn");
+        expect(JSON.stringify(response._meta)).toContain("Connection to Codex was lost.");
+    });
+
+    it("fails a prompt whose app-server dies while it waits for a turn Codex started itself", async () => {
+        const fixture = createRecoveryFixture();
+        await initialize(fixture, true, {_meta: {jetbrains: {air: {version: 1, capabilities: ["sessionFailure", "nativeSubagentSessions"]}}}});
+        const {sessionId} = await fixture.agent.newSession({cwd: "/work", mcpServers: []});
+        const {prompt} = await startTurn(fixture, sessionId);
+        const subagent = (status: "running" | "completed") => fixture.current().rpc.notify({
+            method: status === "running" ? "item/started" : "item/completed",
+            params: {
+                threadId: sessionId,
+                turnId: "turn-1",
+                item: {
+                    type: "collabAgentToolCall", id: "spawn", tool: "spawnAgent",
+                    status: status === "running" ? "inProgress" : "completed", senderThreadId: sessionId,
+                    receiverThreadIds: ["child-1"], prompt: "Child task", model: null, reasoningEffort: null,
+                    agentsStates: {"child-1": {status, message: null}},
+                },
+            },
+        });
+        subagent("running");
+        completeTurn(fixture, sessionId);
+        fixture.current().rpc.notify({
+            method: "turn/started",
+            params: {threadId: sessionId, turn: {id: "own-turn", items: [], status: "inProgress", error: null}},
+        });
+        subagent("completed");
+        let settled = false;
+        void prompt.finally(() => { settled = true; });
+        await new Promise(resolve => setTimeout(resolve, 20));
+        expect(settled).toBe(false);
+
+        await fixture.kill();
+
+        const response = await prompt;
+        expect(JSON.stringify(response._meta)).toContain("Connection to Codex was lost.");
+    });
+
+    it("fails a prompt whose app-server dies while it waits for the reply to a subagent", async () => {
+        vi.spyOn(CodexAcpClient.prototype, "wakesOnAgentMessages").mockResolvedValue(true);
+        const fixture = createRecoveryFixture();
+        await initialize(fixture, true, {_meta: {jetbrains: {air: {version: 1, capabilities: ["sessionFailure", "nativeSubagentSessions"]}}}});
+        const {sessionId} = await fixture.agent.newSession({cwd: "/work", mcpServers: []});
+        const {prompt} = await startTurn(fixture, sessionId);
+        fixture.current().rpc.notify({
+            method: "item/started",
+            params: {
+                threadId: sessionId,
+                turnId: "turn-1",
+                item: {
+                    type: "collabAgentToolCall", id: "spawn", tool: "spawnAgent", status: "inProgress",
+                    senderThreadId: sessionId, receiverThreadIds: ["child-1"], prompt: "Child task", model: null,
+                    reasoningEffort: null, agentsStates: {"child-1": {status: "running", message: null}},
+                },
+            },
+        });
+        completeTurn(fixture, sessionId);
+        fixture.current().rpc.notify({
+            method: "turn/completed",
+            params: {threadId: "child-1", turn: {id: "child-turn", items: [], status: "completed", error: null}},
+        });
+        let settled = false;
+        void prompt.finally(() => { settled = true; });
+        await new Promise(resolve => setTimeout(resolve, 20));
+        expect(settled).toBe(false);
+
+        await fixture.kill();
+
+        const response = await prompt;
         expect(JSON.stringify(response._meta)).toContain("Connection to Codex was lost.");
     });
 
