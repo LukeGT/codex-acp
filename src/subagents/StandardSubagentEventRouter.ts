@@ -1017,6 +1017,8 @@ export class StandardSubagentEventRouter implements SubagentEventRouter {
             state: turn.status === "interrupted" ? "cancelled" : turn.status === "failed" ? "failed" : "completed"}];
     }
     async wait(_signal: AbortSignal): Promise<"settled"> { return "settled"; }
+    isReplyOwed(): boolean { return false; }
+    async waitForReply(_wakes: Promise<boolean>, _signal: AbortSignal, _timeoutMs: number): Promise<void> {}
     hasOutstanding(): boolean { return [...this.children.values()].some(child => child.turnId !== null); }
     legacyActivityStarted(item: ThreadItem & {type: "subAgentActivity"}) {
         this.legacyActivities.add(item.id);

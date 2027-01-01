@@ -1362,6 +1362,14 @@ export class CodexAcpClient {
         return this.codexClient.mcpStartup.version();
     }
 
+    /** Whether Codex starts a turn for a subagent's result that arrives while none runs. It does not by default. */
+    async wakesOnAgentMessages(cwd: string): Promise<boolean> {
+        const override = recordOrNull(expandConfigTables(this.config, "features")["features"])?.["wake_on_agent_messages"];
+        if (typeof override === "boolean") return override;
+        const read = await this.codexClient.configRead({cwd, includeLayers: false});
+        return recordOrNull(read?.config?.["features"])?.["wake_on_agent_messages"] === true;
+    }
+
     private async createSessionConfig(
         request: WithAcpMcpServers<acp.NewSessionRequest>,
         previousCwd?: string,
