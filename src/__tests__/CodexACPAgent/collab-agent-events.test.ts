@@ -757,6 +757,89 @@ describe("CodexEventHandler - collab agent tool call events", () => {
         ]);
     });
 
+    it("reports the output and exit of a command that outlives its subagent", async () => {
+        await initializeNativeSubagents();
+        const activity: ServerNotification = {
+            method: "item/started",
+            params: {
+                threadId: sessionId,
+                turnId: "turn-1",
+                startedAtMs: 0,
+                item: {
+                    type: "subAgentActivity",
+                    model: null,
+                    reasoningEffort: null,
+                    id: "activity-child",
+                    kind: "started",
+                    agentThreadId: "child-1",
+                    agentPath: "/root/researcher",
+                },
+            },
+        };
+        const command = {
+            type: "commandExecution" as const,
+            id: "command-1",
+            pluginId: null,
+            scriptPath: null,
+            command: "make",
+            cwd: "/workspace",
+            processId: "1",
+            source: "agent" as const,
+            commandActions: [],
+            durationMs: null,
+        };
+        await setupPromptAndSendNotifications(mockFixture, sessionId, sessionState, [
+            activity,
+            {
+                method: "item/started",
+                params: {
+                    threadId: "child-1",
+                    turnId: "turn-child",
+                    startedAtMs: 0,
+                    item: {...command, status: "inProgress", aggregatedOutput: null, exitCode: null},
+                },
+            },
+            {
+                method: "turn/completed",
+                params: {
+                    threadId: "child-1",
+                    turn: {
+                        id: "turn-child",
+                        items: [],
+                        clientTurnId: null,
+                        rootTurnId: null,
+                        itemsView: "notLoaded",
+                        status: "completed",
+                        error: null,
+                        startedAt: null,
+                        completedAt: null,
+                        durationMs: null,
+                    },
+                },
+            },
+            {
+                method: "item/commandExecution/outputDelta",
+                params: {threadId: "child-1", turnId: "turn-child", itemId: "command-1", delta: "built"},
+            },
+            {
+                method: "item/completed",
+                params: {
+                    threadId: "child-1",
+                    turnId: "turn-child",
+                    completedAtMs: 0,
+                    item: {...command, status: "failed", aggregatedOutput: "built", exitCode: 2},
+                },
+            },
+        ]);
+
+        const late = mockFixture.getAcpConnectionEvents([])
+            .filter(event => event.method === "sessionUpdate")
+            .map(event => event.args[0])
+            .filter(args => args.sessionId === "child-1" && args.update.sessionUpdate === "tool_call_update");
+        expect(JSON.stringify(late)).toContain("built");
+        expect(late.at(-1)?.update).toMatchObject({toolCallId: "command-1", status: "failed"});
+    });
+
     it("keeps unsupported collaboration controls visible in native mode", async () => {
         await initializeNativeSubagents();
         const collab = (
